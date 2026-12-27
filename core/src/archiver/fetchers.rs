@@ -144,13 +144,14 @@ pub async fn fetch_topic_meta(client: &Client, topic_id: u32) -> error::Result<T
 
 /// Get category names from a leaf category id.
 async fn categories_from_id(client: &Client, leaf_id: usize) -> error::Result<Vec<Category>> {
-    stream::try_unfold(leaf_id, |id| async move {
+    stream::try_unfold(Some(leaf_id), |id| async move {
+        let Some(id) = id else { return Ok(None) };
         let url = format!("https://shuiyuan.sjtu.edu.cn/c/{id}/show.json");
         let resp: RespCategory = client.send_json(client.get(url)).await?;
 
         let yielded = resp.category.inner;
         let next = resp.category.parent_category_id;
-        Ok(next.map(|id| (yielded, id)))
+        Ok(Some((yielded, next)))
     })
     .try_collect()
     .await

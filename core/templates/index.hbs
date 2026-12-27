@@ -2,6 +2,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+    <meta charset="UTF-8">
     <meta
             data-topic-id="{{id}}"
             data-title="{{escape title}}"
@@ -12,7 +13,6 @@
             data-archiver-name="shuiyuan-archiver"
             data-archiver-version="{{app_version}}"
     />
-    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
     {{#if description}}
         <meta name="description" content="{{escape description}}">
     {{/if}}
@@ -92,7 +92,7 @@
                     <span itemprop="name">{{escape this.username}}</span>
                 </a>
                     {{#if this.name}}
-                        ({{this.name}})
+                        ({{escape this.name}})
                     {{/if}}
           </span>
                 <span class="crawler-post-infos">

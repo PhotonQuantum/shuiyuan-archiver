@@ -236,7 +236,7 @@ async fn process_resp_post(
     let emojis = futs.try_collect().await?;
 
     Ok(Post {
-        name: resp_post.name,
+        name: resp_post.name.unwrap_or_default(),
         number: resp_post.post_number,
         username: resp_post.username,
         created_at: resp_post.created_at.to_string(),
