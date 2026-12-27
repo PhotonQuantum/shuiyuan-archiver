@@ -71,7 +71,7 @@ pub struct RespPost {
     pub actions_summary: Vec<Actions>,
     pub reply_to_post_number: Option<usize>,
     pub retorts: Vec<RespRetort>,
-    pub avatar_template: String,
+    pub avatar_template: Option<String>,
     pub action_code: Option<String>,
     #[serde(default)]
     pub polls: Vec<RespPoll>,

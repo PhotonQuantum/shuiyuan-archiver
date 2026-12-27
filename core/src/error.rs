@@ -30,6 +30,14 @@ pub enum Error {
     Base64Decode(#[from] base64::DecodeError),
     #[error("rsa error: {0}")]
     Rsa(#[from] rsa::errors::Error),
+    #[error("invalid API token")]
+    InvalidToken,
+    #[error("expected a resource, received an HTML page")]
+    UnexpectedHtml,
+    #[error("invalid asset URL")]
+    InvalidAssetUrl,
+    #[error("invalid or excessive redirects")]
+    InvalidRedirect,
     #[error("bytes stream stuck")]
     StreamStuck,
     #[error("atomic file poisoned")]

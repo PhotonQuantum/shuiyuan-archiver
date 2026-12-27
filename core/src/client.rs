@@ -1,6 +1,5 @@
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
-use std::iter;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +9,6 @@ use base64::Engine;
 use futures::StreamExt;
 use futures_retry_policies::retry_policies::RetryPolicies;
 use leaky_bucket::RateLimiter;
-use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{ClientBuilder, Response};
 use reqwest_middleware::{
     ClientBuilder as ClientBuilderWithMiddleware, ClientWithMiddleware, RequestBuilder,
@@ -25,7 +23,7 @@ use uuid::Uuid;
 
 use crate::atomic_file::AtomicFile;
 use crate::error::{Error, Result};
-use crate::middleware::{BypassThrottle, RetryMiddleware, TimeoutMiddleware};
+use crate::middleware::{BypassThrottle, ForumAuth, RetryMiddleware, TimeoutMiddleware};
 
 pub const MAX_CONN: usize = 4;
 pub const LOOSE_MAX_CONN: usize = 64;
@@ -292,18 +290,13 @@ pub async fn create_client_with_token(
 ) -> Result<Client> {
     let client = ClientBuilder::new()
         .connect_timeout(Duration::from_secs(10))
-        .default_headers(
-            iter::once((
-                HeaderName::from_static("user-api-key"),
-                HeaderValue::from_str(token).expect("illegal token"),
-            ))
-            .collect(),
-        )
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
     let client = ClientBuilderWithMiddleware::new(client)
         .with(RetryMiddleware::new(rate_limit_callback))
         .with(TimeoutMiddleware::new(MAX_STREAM_STUCK_TIME))
+        .with(ForumAuth::new(token)?)
         .build();
 
     client
@@ -355,7 +348,7 @@ impl ResponseExt for Response {
                     file.write(bytes).await?;
                     continue;
                 }
-                Ok(Some(Err(e))) => Err(e.into()),
+                Ok(Some(Err(e))) => Err(e.without_url().into()),
                 Ok(None) => {
                     file.commit().await?;
                     Ok(())

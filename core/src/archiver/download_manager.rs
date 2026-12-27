@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use reqwest::header::CONTENT_TYPE;
+use reqwest::Response;
 use tap::{Pipe, TapFallible, TapOptional};
 use tokio::sync::mpsc::Sender;
 use tokio::sync::Semaphore;
@@ -16,6 +17,29 @@ use crate::error;
 use crate::shared_promise::{shared_promise_pair, SharedPromise};
 
 const OPEN_FILES_LIMIT: usize = 128;
+
+fn checked_resource(response: Response) -> error::Result<Response> {
+    let response = response
+        .error_for_status()
+        .map_err(reqwest::Error::without_url)?;
+    // A login page returned after a redirect must not poison the resource cache.
+    let mime = content_type(&response);
+    if mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml")
+    {
+        return Err(error::Error::UnexpectedHtml);
+    }
+    Ok(response)
+}
+
+fn content_type(response: &Response) -> &str {
+    response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .unwrap_or_default()
+        .trim()
+}
 
 pub struct DownloadManager {
     client: Client,
@@ -71,7 +95,7 @@ impl DownloadManager {
                     let save_path = save_path.clone();
                     let open_files_sem = self.open_files_sem.clone();
                     async move {
-                        let resp = req.send().await?;
+                        let resp = checked_resource(req.send().await?)?;
 
                         let _guard = open_files_sem.acquire().await.expect("semaphore closed");
                         let file = AtomicFile::new(&save_path).tap_err(|e| {
@@ -93,8 +117,7 @@ impl DownloadManager {
         Ok(())
     }
     pub async fn download_avatar(&self, from: String, filename: &str) -> error::Result<PathBuf> {
-        let filename = PathBuf::from(filename);
-        let relative_path = PathBuf::from("resources").join(&filename);
+        let relative_path = PathBuf::from("resources").join(filename);
         let save_path = self.save_to.join(&relative_path);
 
         #[allow(clippy::significant_drop_in_scrutinee)]
@@ -111,23 +134,22 @@ impl DownloadManager {
             Ok(swear) => {
                 self.reporter.send(DownloadEvent::ResourceTotalInc).await?;
 
-                if !save_path.exists() {
-                    let url = format!("https://shuiyuan.sjtu.edu.cn{from}");
-                    let req = self.client.get(url);
+                let relative_path = if save_path.is_file() {
+                    relative_path
+                } else if save_path.with_extension("svg").is_file() {
+                    relative_path.with_extension("svg")
+                } else {
+                    let req = self.client.get(from);
                     self.client
                         .with(req, move |req| {
-                            let mut save_path = save_path.clone();
-                            let mut filename = filename.clone();
+                            let mut relative_path = relative_path.clone();
                             let open_files_sem = self.open_files_sem.clone();
                             async move {
-                                let resp = req.send().await?;
-                                let content_type =
-                                    resp.headers().get(CONTENT_TYPE).unwrap().clone();
-
-                                if content_type.to_str().unwrap().contains("svg") {
-                                    save_path.set_extension("svg");
-                                    filename.set_extension("svg");
+                                let resp = checked_resource(req.send().await?)?;
+                                if content_type(&resp).eq_ignore_ascii_case("image/svg+xml") {
+                                    relative_path.set_extension("svg");
                                 }
+                                let save_path = self.save_to.join(&relative_path);
 
                                 let _guard =
                                     open_files_sem.acquire().await.expect("semaphore closed");
@@ -138,11 +160,11 @@ impl DownloadManager {
                                 resp.bytes_to_atomic_file(file).await.tap_err(|e| {
                                     warn!(?save_path, ?e, "[download_avatar] atomic_file_write");
                                 })?;
-                                Ok(())
+                                Ok(relative_path)
                             }
                         })
-                        .await?;
-                }
+                        .await?
+                };
 
                 swear.fulfill(relative_path.clone());
 
