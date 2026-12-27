@@ -22,7 +22,7 @@ use crate::models::{
 };
 use crate::preloaded_store::PreloadedStore;
 
-const IMAGE_SUFFIXES: [&str; 4] = ["jpg", "jpeg", "gif", "png"];
+const IMAGE_SUFFIXES: [&str; 6] = ["jpg", "jpeg", "gif", "png", "webp", "avif"];
 const VIDEO_SUFFIXES: [&str; 3] = ["mp4", "mov", "avi"];
 
 pub async fn fetch_avatar(
@@ -38,11 +38,18 @@ pub async fn fetch_avatar(
     };
     let avatar_url = template.replace("{size}", "40");
     let url = absolute_url(&avatar_url).ok_or(error::Error::InvalidAssetUrl)?;
-    let avatar_filename = format!(
-        "{}_{}",
-        utils::calculate_hash(&avatar_url),
-        sanitize_filename::sanitize(url.path().rsplit('/').next().unwrap())
-    );
+    // Keep existing avatar cache names when they are safe as local URL segments.
+    let name = url.path().rsplit('/').next().unwrap();
+    let avatar_filename = if !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        format!("{}_{}", utils::calculate_hash(&avatar_url), name)
+    } else {
+        format!("avatar_{}", url_to_filename(&url))
+    };
 
     download_manager
         .download_avatar(url.into(), &avatar_filename)
@@ -56,58 +63,39 @@ pub async fn fetch_emoji_from_retort(
     preloaded_store: &PreloadedStore,
     r: RespRetort,
 ) -> error::Result<(String, usize)> {
-    let filename = if let Some(emoji_path) = preloaded_store.custom_emoji(&r.emoji) {
-        let filename = sanitize_filename::sanitize(emoji_path.rsplit('/').next().unwrap());
-        download_manager
-            .download_asset(
-                absolute_url(emoji_path)
-                    .ok_or(error::Error::InvalidAssetUrl)?
-                    .into(),
-                &filename,
-                false,
+    let path = preloaded_store
+        .custom_emoji(&r.emoji)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            format!(
+                "/images/emoji/google/{}.png",
+                utils::normalize_emoji(&r.emoji)
             )
-            .await?;
-        filename
-    } else {
-        let filename = sanitize_filename::sanitize(format!("{}.png", r.emoji));
-        let url = format!(
-            "/images/emoji/google/{}.png",
-            utils::normalize_emoji(&r.emoji)
-        );
-        download_manager
-            .download_asset(
-                absolute_url(&url)
-                    .ok_or(error::Error::InvalidAssetUrl)?
-                    .into(),
-                &filename,
-                false,
-            )
-            .await?;
-        filename
-    };
-    let count = r.usernames.len();
-    Ok((filename, count))
+        });
+    let url = absolute_url(&path).ok_or(error::Error::InvalidAssetUrl)?;
+    let filename = url_to_filename(&url);
+    download_manager
+        .download_asset(url.into(), &filename, false)
+        .await?;
+    Ok((filename, r.usernames.len()))
 }
 
-fn url_to_filename(url: &str) -> String {
-    let (url, query) = url.split_once('?').unwrap_or((url, ""));
-    let (url, fragment) = url.split_once('#').unwrap_or((url, ""));
-    let filename = url.rsplit_once('/').map_or(url, |(_, filename)| filename);
-    let (basename, ext) = filename.rsplit_once('.').unwrap_or((filename, ""));
-    let mut new_name = basename.to_string();
-    if !query.is_empty() {
-        new_name.push('_');
-        new_name.push_str(query);
+fn url_to_filename(url: &Url) -> String {
+    let filename = url.path().rsplit('/').next().unwrap();
+    let (stem, ext) = filename.rsplit_once('.').unwrap_or((filename, ""));
+    let ext =
+        if !ext.is_empty() && ext.len() <= 12 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            ext
+        } else {
+            "bin"
+        };
+    // Reuse content-addressed Discourse uploads. For other URLs, avoid both
+    // basename collisions and embedding query strings in offline paths.
+    if url.query().is_none() && stem.len() == 40 && stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("{stem}.{ext}")
+    } else {
+        format!("{:016x}.{ext}", utils::calculate_hash(url))
     }
-    if !fragment.is_empty() {
-        new_name.push('_');
-        new_name.push_str(fragment);
-    }
-    if !ext.is_empty() {
-        new_name.push('.');
-        new_name.push_str(ext);
-    }
-    sanitize_filename::sanitize(new_name)
 }
 
 fn absolute_url(raw: &str) -> Option<Url> {
@@ -128,19 +116,14 @@ pub async fn fetch_assets_of_content(
     let ExtractAssetResult {
         urls,
         rewritten_content,
-    } = extract_asset_url(content, anonymous);
+    } = extract_asset_url(content, anonymous)?;
 
     let futs: FuturesUnordered<_> = urls
         .into_iter()
         .map(|url| async move {
+            let filename = url_to_filename(&url);
             download_manager
-                .download_asset(
-                    absolute_url(&url)
-                        .ok_or(error::Error::InvalidAssetUrl)?
-                        .into(),
-                    &url_to_filename(&url),
-                    false,
-                )
+                .download_asset(url.into(), &filename, false)
                 .await
         })
         .collect();
@@ -258,92 +241,90 @@ pub fn reify_vote(post: RespPost) -> error::Result<RespPost> {
 }
 
 fn rewrite_srcset(attr: &str, mut rewrite: impl FnMut(&str) -> Option<String>) -> Option<String> {
-    attr.split(',')
-        .map(|s| {
-            let a = s.chars().take_while(|c| c.is_whitespace()).count();
-            let b = s.chars().rev().take_while(|c| c.is_whitespace()).count();
-            (a, &s[a..s.len() - b], b)
-        })
-        .map(|(a, s, b)| {
-            if let Some((url, scale)) = s.rsplit_once(' ') {
-                rewrite(url).map(|s| format!("{}{} {}{}", " ".repeat(a), s, scale, " ".repeat(b)))
-            } else {
-                rewrite(s).map(|s| format!("{}{}{}", " ".repeat(a), s, " ".repeat(b)))
+    let candidates = attr
+        .split(',')
+        .map(|part| {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
             }
+            let (url, descriptor) =
+                part.split_at(part.find(char::is_whitespace).unwrap_or(part.len()));
+            Some(format!("{}{descriptor}", rewrite(url)?))
         })
-        .try_fold(String::new(), |mut acc, s| {
-            acc.push_str(&s?);
-            Some(acc)
-        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(candidates.join(", "))
 }
 
-fn filter_media(url: &str) -> bool {
-    let no_query = url.rsplit_once('?').map_or(url, |(url, _)| url);
-    let no_fragment = no_query.rsplit_once('#').map_or(no_query, |(url, _)| url);
-    let filename = no_fragment
-        .rsplit_once('/')
-        .map_or(no_fragment, |(_, filename)| filename);
-    let ext = filename.rsplit_once('.').map_or(filename, |(_, ext)| ext);
-    VIDEO_SUFFIXES.iter().any(|&s| ext.eq_ignore_ascii_case(s))
-        || IMAGE_SUFFIXES.iter().any(|&s| ext.eq_ignore_ascii_case(s))
+fn media_url(raw: &str, attachment: bool) -> Option<Url> {
+    let decoded = htmlescape::decode_html(raw).unwrap_or_else(|_| raw.to_owned());
+    let url = absolute_url(&decoded)?;
+    let path = url.path();
+    let supported = if attachment {
+        matches!(
+            url.host_str(),
+            Some("shuiyuan.sjtu.edu.cn" | "shuiyuan.s3.jcloud.sjtu.edu.cn")
+        ) && ["/uploads/", "/secure-uploads/", "/original/"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+    } else {
+        let (_, ext) = path.rsplit_once('.')?;
+        VIDEO_SUFFIXES
+            .iter()
+            .chain(IMAGE_SUFFIXES.iter())
+            .any(|s| ext.eq_ignore_ascii_case(s))
+    };
+    supported.then_some(url)
 }
 
 struct ExtractAssetResult {
-    urls: Vec<String>,
+    urls: Vec<Url>,
     rewritten_content: String,
 }
 
-fn extract_asset_url(content: &str, anonymous: bool) -> ExtractAssetResult {
+fn extract_asset_url(content: &str, anonymous: bool) -> error::Result<ExtractAssetResult> {
     let urls = RefCell::new(vec![]);
-
-    let a_rule = element!("a", |el| {
-        if let Some(url) = el.get_attribute("src") {
-            if filter_media(&url) {
-                el.set_attribute("src", &format!("resources/{}", url_to_filename(&url)))?;
-                urls.borrow_mut().push(url);
-            }
-        }
-        if let Some(srcset) = el.get_attribute("srcset") {
-            let mut srcset_imgs = vec![];
-            if let Some(srcset) = rewrite_srcset(&srcset, |url| {
-                if filter_media(url) {
-                    srcset_imgs.push(url.to_string());
-                    Some(format!("resources/{}", url_to_filename(url)))
-                } else {
-                    None
-                }
-            }) {
-                el.set_attribute("srcset", &srcset)?;
-                urls.borrow_mut().extend(srcset_imgs);
-            }
+    let a_rule = element!("a.lightbox[href], a.attachment[href]", |el| {
+        let attachment = el
+            .get_attribute("class")
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .any(|class| class == "attachment");
+        if let Some(url) = el
+            .get_attribute("href")
+            .and_then(|s| media_url(&s, attachment))
+        {
+            el.set_attribute("href", &format!("resources/{}", url_to_filename(&url)))?;
+            urls.borrow_mut().push(url);
         }
         Ok(())
     });
 
-    let img_n_source = if anonymous {
-        "img:not(.avatar), source"
-    } else {
-        "img, source"
-    };
-    let img_rule = element!(img_n_source, |el| {
-        if let Some(url) = el.get_attribute("src") {
-            if filter_media(&url) {
-                el.set_attribute("src", &format!("resources/{}", url_to_filename(&url)))?;
-                urls.borrow_mut().push(url);
-            }
+    let img_rule = element!("img, source, video", |el| {
+        if anonymous
+            && el
+                .get_attribute("class")
+                .unwrap_or_default()
+                .split_ascii_whitespace()
+                .any(|class| class == "avatar")
+        {
+            el.remove();
+            return Ok(());
+        }
+        if let Some(url) = el.get_attribute("src").and_then(|s| media_url(&s, false)) {
+            el.set_attribute("src", &format!("resources/{}", url_to_filename(&url)))?;
+            urls.borrow_mut().push(url);
         }
         if let Some(srcset) = el.get_attribute("srcset") {
-            let mut srcset_imgs = vec![];
-            if let Some(srcset) = rewrite_srcset(&srcset, |url| {
-                if filter_media(url) {
-                    srcset_imgs.push(url.to_string());
-                    Some(format!("resources/{}", url_to_filename(url)))
-                } else {
-                    None
-                }
+            let mut images = vec![];
+            if let Some(srcset) = rewrite_srcset(&srcset, |raw| {
+                let url = media_url(raw, false)?;
+                let path = format!("resources/{}", url_to_filename(&url));
+                images.push(url);
+                Some(path)
             }) {
                 el.set_attribute("srcset", &srcset)?;
-                urls.borrow_mut().extend(srcset_imgs);
+                urls.borrow_mut().extend(images);
             }
         }
         Ok(())
@@ -355,17 +336,69 @@ fn extract_asset_url(content: &str, anonymous: bool) -> ExtractAssetResult {
             element_content_handlers: vec![a_rule, img_rule],
             ..RewriteStrSettings::default()
         },
-    )
-    .unwrap();
-    ExtractAssetResult {
+    )?;
+    Ok(ExtractAssetResult {
         urls: urls.into_inner(),
         rewritten_content,
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::absolute_url;
+    use super::{absolute_url, extract_asset_url, rewrite_srcset, url_to_filename};
+
+    #[test]
+    fn offline_links_and_srcset() {
+        let result = extract_asset_url(
+            r#"<a class="lightbox" href="//cdn.example.org/full.png">
+                <img src="/small.png" srcset="/small.png, /full.webp 2x"></a>
+                <a class="attachment" href="/uploads/default/资料.pdf">资料</a>
+                <a href="/t/42">普通链接</a><a href="https://example.org/x.jpg">外链</a>
+                <a class="attachment" href="https://example.org/original/doc.pdf">外部文件</a>"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(result.urls.len(), 5);
+        for url in &result.urls {
+            assert!(result
+                .rewritten_content
+                .contains(&format!("resources/{}", url_to_filename(url))));
+        }
+        assert!(result.rewritten_content.contains(", resources/"));
+        assert!(result.rewritten_content.contains(".webp 2x"));
+        assert!(result.rewritten_content.contains(r#"href="/t/42""#));
+        assert!(result
+            .rewritten_content
+            .contains("https://example.org/x.jpg"));
+        assert!(result
+            .rewritten_content
+            .contains("https://example.org/original/doc.pdf"));
+        assert!(result.rewritten_content.contains(r#".pdf">资料"#));
+    }
+
+    #[test]
+    fn queries_and_filenames() {
+        let result = extract_asset_url(
+            r#"<img src="/a/x.png?a=1&amp;b=2"><img src="/b/x.png"><img src="/a/x.png?a=2">"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(result.urls[0].query(), Some("a=1&b=2"));
+        let names: std::collections::HashSet<_> = result.urls.iter().map(url_to_filename).collect();
+        assert_eq!(names.len(), 3);
+        assert!(!result.rewritten_content.contains("a="));
+    }
+
+    #[test]
+    fn ignore_unusable_candidates_and_remove_only_avatars_when_anonymous() {
+        assert!(rewrite_srcset("a.png,   , b.png 2x", |s| Some(s.to_owned())).is_none());
+        let result = extract_asset_url(
+            r#"<img src="/ok.png"><img class="avatar other" src="/private.png"><img srcset="/unused.png 1x, data:image/png;base64,AB 2x">"#, true,
+        ).unwrap();
+        assert_eq!(result.urls.len(), 1);
+        assert!(!result.rewritten_content.contains("private.png"));
+        assert!(result.rewritten_content.contains("data:image/png"));
+    }
 
     #[test]
     fn resolve_avatar_and_asset_urls() {
