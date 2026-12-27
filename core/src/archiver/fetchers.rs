@@ -115,7 +115,7 @@ pub async fn fetch_assets_of_content(
                 .await
         })
         .collect();
-    futs.try_collect().await?;
+    futs.try_collect::<()>().await?;
 
     Ok(rewritten_content)
 }
