@@ -129,8 +129,44 @@ pub async fn fetch_topic_meta(client: &Client, topic_id: u32) -> error::Result<T
     let url = format!("https://shuiyuan.sjtu.edu.cn/t/{topic_id}.json");
     let resp: RespTopic = client.send_json(client.get(url)).await?;
 
-    let first_post = resp.post_stream.posts.first().expect("at least one post");
+    let stream = resp.post_stream;
+    let first_post = stream
+        .posts
+        .first()
+        .ok_or(error::Error::IncompletePostStream)?;
     let description = utils::summarize(&first_post.cooked);
+
+    let post_ids = if let Some(ids) = stream.stream {
+        ids
+    } else if stream.is_mega_topic {
+        // For large topics Discourse gives a lastId instead of a stream.
+        // post_ids returns the visible IDs strictly after the given post number.
+        #[derive(serde::Deserialize)]
+        struct PostIds {
+            post_ids: Vec<u32>,
+        }
+        let last = stream.last_id.ok_or(error::Error::IncompletePostStream)?;
+        let url = format!("https://shuiyuan.sjtu.edu.cn/t/{topic_id}/post_ids.json");
+        let req = client
+            .get(url)
+            .query(&[("post_number", first_post.post_number)]);
+        let mut ids: PostIds = client.send_json(req).await?;
+        ids.post_ids.insert(0, first_post.id);
+        if ids.post_ids.last() != Some(&last) {
+            return Err(error::Error::IncompletePostStream);
+        }
+        ids.post_ids
+    } else {
+        return Err(error::Error::IncompletePostStream);
+    };
+    if stream
+        .posts
+        .iter()
+        .map(|p| p.id)
+        .ne(post_ids.iter().copied().take(stream.posts.len()))
+    {
+        return Err(error::Error::IncompletePostStream);
+    }
 
     Ok(TopicMeta {
         id: topic_id,
@@ -138,7 +174,7 @@ pub async fn fetch_topic_meta(client: &Client, topic_id: u32) -> error::Result<T
         description,
         categories: categories_from_id(client, resp.category_id).await?,
         tags: resp.tags,
-        post_ids: resp.post_stream.stream.expect("exists"),
+        post_ids,
     })
 }
 

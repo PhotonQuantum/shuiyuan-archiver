@@ -2,8 +2,8 @@
 
 use std::fs;
 use std::fs::File;
+use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
 
 use futures::stream::FuturesOrdered;
 use futures::TryStreamExt;
@@ -11,7 +11,6 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::Serialize;
 use tokio::sync::mpsc::Sender;
-use tokio::sync::Barrier;
 use typeshare::typeshare;
 
 pub use fetchers::fetch_topic_meta;
@@ -30,7 +29,8 @@ mod fetchers;
 mod template;
 mod utils;
 
-const FETCH_PAGE_SIZE: usize = 400;
+// Keep the encoded post_ids[] query well below common 8 KiB request-line limits.
+const FETCH_PAGE_SIZE: usize = 100;
 const EXPORT_PAGE_SIZE: usize = 20;
 
 /// Download events.
@@ -152,58 +152,56 @@ async fn archive_resp_posts(
     reporter: Sender<DownloadEvent>,
 ) -> Result<Vec<Post>> {
     let topic_id = topic_meta.id;
-    let posts_total = topic_meta.post_ids.len();
-    let chunks_total = utils::ceil_div(posts_total, FETCH_PAGE_SIZE);
+    let url = format!("https://shuiyuan.sjtu.edu.cn/t/{topic_id}/posts.json");
+    let posts = fetch_post_chunks(&topic_meta.post_ids, &reporter, |ids| {
+        let query: Vec<_> = ids.iter().map(|i| ("post_ids[]", i)).collect();
+        let req = client
+            .get(&url)
+            .query(&query)
+            .with_conn_weight(MAX_CONN as u32)
+            .with_throttle_weight(MAX_THROTTLE_WEIGHT);
+        client.send_json(req)
+    })
+    .await?;
+
+    // Resource progress starts only after the last post batch has completed.
+    let futs: FuturesOrdered<_> = posts
+        .into_iter()
+        .map(|post| process_resp_post(client, download_manager, preloaded_store, anonymous, post))
+        .collect();
+    futs.try_collect().await
+}
+
+async fn fetch_post_chunks<'a, F>(
+    post_ids: &'a [u32],
+    reporter: &Sender<DownloadEvent>,
+    fetch: impl Fn(&'a [u32]) -> F,
+) -> Result<Vec<RespPost>>
+where
+    F: Future<Output = Result<RespPosts>>,
+{
+    if post_ids.is_empty() {
+        return Err(Error::IncompletePostStream);
+    }
+    let chunks = post_ids.chunks(FETCH_PAGE_SIZE);
     reporter
-        .send(DownloadEvent::PostChunksTotal(chunks_total as u32))
+        .send(DownloadEvent::PostChunksTotal(chunks.len() as u32))
         .await?;
 
-    let barrier = Arc::new(Barrier::new(chunks_total));
-    let futs: FuturesOrdered<_> = topic_meta
-        .post_ids
-        .chunks(FETCH_PAGE_SIZE)
-        .map(move |post_ids| {
-            let reporter = reporter.clone();
-            let barrier = barrier.clone();
-
-            let url = format!("https://shuiyuan.sjtu.edu.cn/t/{topic_id}/posts.json");
-            let query: Vec<_> = post_ids.iter().map(|i| ("post_ids[]", i)).collect();
-            let req = client
-                .get(url)
-                .query(&query)
-                .with_conn_weight(MAX_CONN as u32)
-                .with_throttle_weight(MAX_THROTTLE_WEIGHT);
-            async move {
-                let resp: RespPosts = client.send_json(req).await?;
-
-                reporter
-                    .send(DownloadEvent::PostChunksDownloadedInc)
-                    .await?;
-                // Continue only after all posts ids are fetched
-                barrier.wait().await;
-
-                let futs: FuturesOrdered<_> = resp
-                    .post_stream
-                    .posts
-                    .into_iter()
-                    .map(|resp_post| {
-                        process_resp_post(
-                            client,
-                            download_manager,
-                            preloaded_store,
-                            anonymous,
-                            resp_post,
-                        )
-                    })
-                    .collect();
-                let posts: Vec<Post> = futs.try_collect().await?;
-                Ok::<_, Error>(posts)
-            }
-        })
-        .collect();
-
-    let nested: Vec<Vec<Post>> = futs.try_collect().await?;
-    Ok(nested.into_iter().flatten().collect())
+    // Each request already takes all connection permits. Waiting here instead of
+    // inside an ordered queue lets an error in any batch return immediately.
+    let mut posts = Vec::with_capacity(post_ids.len());
+    for ids in chunks {
+        let batch = fetch(ids).await?.post_stream.posts;
+        if batch.iter().map(|p| p.id).ne(ids.iter().copied()) {
+            return Err(Error::IncompletePostStream);
+        }
+        posts.extend(batch);
+        reporter
+            .send(DownloadEvent::PostChunksDownloadedInc)
+            .await?;
+    }
+    Ok(posts)
 }
 
 async fn process_resp_post(
@@ -256,4 +254,67 @@ fn likes_of_resp_post(resp_post: &RespPost) -> usize {
         .filter(|a| a.id == 2)
         .find_map(|a| a.count)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::{from_value, json};
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+
+    use super::{fetch_post_chunks, DownloadEvent, Error, RespPosts, FETCH_PAGE_SIZE};
+
+    fn response(ids: &[u32]) -> RespPosts {
+        let posts: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                json!({
+                    "id": id, "post_number": id, "name": "", "username": "example",
+                    "created_at": "2023-01-01T00:00:00Z", "cooked": "<p>test</p>",
+                    "avatar_template": "/example/{size}.png", "actions_summary": [], "retorts": []
+                })
+            })
+            .collect();
+        from_value(json!({"post_stream":{"posts": posts}})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn later_batch_failure_returns_without_waiting_for_resources() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let ids: Vec<_> = (1..=FETCH_PAGE_SIZE as u32 + 1).collect();
+        let fetch = fetch_post_chunks(&ids, &tx, |chunk| async move {
+            if chunk.len() == 1 {
+                return Err(Error::StreamStuck);
+            }
+            Ok(response(chunk))
+        });
+        let result = timeout(Duration::from_secs(2), fetch).await.unwrap();
+        assert!(matches!(result, Err(Error::StreamStuck)));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DownloadEvent::PostChunksTotal(2))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DownloadEvent::PostChunksDownloadedInc)
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn require_the_requested_visible_posts_in_order() {
+        for returned in [vec![1], vec![1, 1], vec![3, 1], vec![1, 2]] {
+            let (tx, _rx) = mpsc::channel(2);
+            let result =
+                fetch_post_chunks(&[1, 3], &tx, |_| async { Ok(response(&returned)) }).await;
+            assert!(matches!(result, Err(Error::IncompletePostStream)));
+        }
+        let (tx, _rx) = mpsc::channel(2);
+        let posts = fetch_post_chunks(&[1, 3], &tx, |ids| async move { Ok(response(ids)) })
+            .await
+            .unwrap();
+        assert_eq!(posts.len(), 2);
+    }
 }
