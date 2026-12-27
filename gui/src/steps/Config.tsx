@@ -3,7 +3,7 @@ import {atom, useRecoilState, useSetRecoilState} from "recoil";
 import {currentStep, maskUserState, saveToState, topicMetaState} from "../states";
 import {fetchMeta, sanitize} from "../commands";
 import debounce from "debounce-promise";
-import {useState} from "react";
+import {useRef, useState} from "react";
 import {openConfirmModal} from "@mantine/modals";
 import {OpenConfirmModal} from "@mantine/modals/lib/context";
 import {dialog, fs, path} from "@tauri-apps/api";
@@ -44,17 +44,19 @@ export const Config = () => {
   const [topicUrl, setTopicUrl] = useRecoilState(topicUrlState);
   const [topicError, setTopicError] = useRecoilState(topicErrorState);
   const [fetching, setFetching] = useState(false);
+  const latestRequest = useRef(0);
   const [savePath, setSavePath] = useRecoilState(savePathState);
 
   const extractTopic = (topic: string) => {
-    const [, name] = topic.match(/https:\/\/shuiyuan.sjtu.edu.cn\/t\/topic\/(\d+)/) || [];
+    const [, name] = topic.match(/https:\/\/shuiyuan\.sjtu\.edu\.cn\/t\/topic\/(\d+)/) || [];
     return name;
   };
 
-  const ready = !topicError && !fetching && topicMeta !== null && savePath !== "";
+  const ready = !topicError && !fetching && topicMeta !== null
+    && topicMeta.id === Number(extractTopic(topicUrl)) && savePath !== "";
 
   const onNextStep = async () => {
-    console.log("readDir", await fs.readDir(savePath));
+    if (!ready) return;
     if (await fs.exists(savePath) && (await fs.readDir(savePath)).length > 0) {
       const filename = await sanitize(`水源_${topicMeta!.title}`);
       const isArchive = (await path.basename(savePath) === filename);
@@ -108,37 +110,30 @@ export const Config = () => {
               <Text size={"xs"} truncate>{topicMeta.title}</Text>
             </Tooltip>
           )}
-        onChange={ev => {
-          const value = ev.target.value;
+        onChange={async ev => {
+          const value = ev.currentTarget.value;
+          const topic = extractTopic(value);
+          const request = ++latestRequest.current;
           setTopicUrl(value);
-          if (value === '') {
-            setTopicError(false);
-            setTopicMeta(null);
-          } else {
-            const topic = extractTopic(value);
-            if (topic) {
-              setTopicError(false);
-              (async () => {
-                try {
-                  setFetching(true);
-                  const meta = await debouncedFetchMeta(parseInt(topic));
-                  setFetching(false);
-                  setTopicMeta(meta);
-                } catch (e) {
-                  console.log("Topic error");
-                  setTopicError(true);
-                }
-              })()
-            } else {
-              setTopicError(true);
-            }
+          setTopicMeta(null);
+          setTopicError(value !== "" && !topic);
+          setFetching(!!topic);
+          if (!topic) return;
+
+          try {
+            const meta = await debouncedFetchMeta(Number(topic));
+            if (request === latestRequest.current) setTopicMeta(meta);
+          } catch {
+            if (request === latestRequest.current) setTopicError(true);
+          } finally {
+            if (request === latestRequest.current) setFetching(false);
           }
         }}/>
-      <TextInput label="保存到" value={savePath} rightSectionWidth={68} rightSection={
+      <TextInput label="保存到" readOnly value={savePath} rightSectionWidth={68} rightSection={
         <Button onClick={() => {
           dialog.open({directory: true}).then(folder => {
-            if (folder !== "") {
-              setSavePath(folder as string);
+            if (typeof folder === "string" && folder !== "") {
+              setSavePath(folder);
             }
           })
         }}>浏览</Button>
