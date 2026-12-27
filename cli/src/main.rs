@@ -47,13 +47,14 @@ async fn entry() -> Result<()> {
             create_subdir,
             no_create_subdir,
         }) => {
-            static RE_URL: Lazy<Regex> =
-                Lazy::new(|| Regex::new(r#"https://shuiyuan.sjtu.edu.cn/t/topic/(\d+)"#).unwrap());
+            static RE_URL: Lazy<Regex> = Lazy::new(|| {
+                Regex::new(r#"https://shuiyuan\.sjtu\.edu\.cn/t/topic/(\d+)"#).unwrap()
+            });
             let topic = if let Some(url) = url {
                 RE_URL
                     .captures(&url)
                     .and_then(|caps| caps.get(1).expect("regex match").as_str().parse().ok())
-                    .ok_or_else(|| anyhow!("Invalid token."))?
+                    .ok_or_else(|| anyhow!("Invalid Shuiyuan topic URL."))?
             } else {
                 topic_id.expect("clap arg match")
             };
