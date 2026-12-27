@@ -226,6 +226,8 @@ impl Client {
                 .timeout(MAX_STREAM_STUCK_TIME)
                 .send()
                 .await?
+                .error_for_status()
+                .map_err(reqwest::Error::without_url)?
                 .json()
                 .await?)
         })

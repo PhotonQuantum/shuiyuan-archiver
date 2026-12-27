@@ -18,6 +18,10 @@ pub struct RespTopic {
 pub struct PostStream {
     pub posts: Vec<RespPost>,
     pub stream: Option<Vec<u32>>,
+    #[serde(default, rename = "isMegaTopic")]
+    pub is_mega_topic: bool,
+    #[serde(rename = "lastId")]
+    pub last_id: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -60,7 +64,7 @@ pub struct Post {
 
 #[derive(Debug, Deserialize)]
 pub struct RespPost {
-    pub id: usize,
+    pub id: u32,
     pub post_number: usize,
     pub name: String,
     pub username: String,

@@ -16,6 +16,8 @@ pub enum Error {
     ReqwestMiddleware(#[from] reqwest_middleware::Error),
     #[error("reqwest error: {0}")]
     Reqwest(#[from] reqwest::Error),
+    #[error("incomplete or inconsistent post stream; refresh the topic and retry")]
+    IncompletePostStream,
     #[error("channel closed")]
     Sender,
     #[error("io error: {0}")]
