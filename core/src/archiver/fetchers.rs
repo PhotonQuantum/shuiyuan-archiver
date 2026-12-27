@@ -6,6 +6,8 @@ use futures::stream::FuturesUnordered;
 use futures::{stream, TryStreamExt};
 use lol_html::html_content::ContentType;
 use lol_html::{element, rewrite_str, RewriteStrSettings};
+use once_cell::sync::Lazy;
+use reqwest::Url;
 use tap::TapFallible;
 use tracing::{error, warn};
 
@@ -26,17 +28,26 @@ const VIDEO_SUFFIXES: [&str; 3] = ["mp4", "mov", "avi"];
 pub async fn fetch_avatar(
     download_manager: &DownloadManager,
     resp_post: &RespPost,
-) -> error::Result<PathBuf> {
-    let avatar_url = resp_post.avatar_template.replace("{size}", "40");
+) -> error::Result<Option<PathBuf>> {
+    let Some(template) = resp_post
+        .avatar_template
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let avatar_url = template.replace("{size}", "40");
+    let url = absolute_url(&avatar_url).ok_or(error::Error::InvalidAssetUrl)?;
     let avatar_filename = format!(
         "{}_{}",
         utils::calculate_hash(&avatar_url),
-        sanitize_filename::sanitize(avatar_url.split('/').last().unwrap())
+        sanitize_filename::sanitize(url.path().rsplit('/').next().unwrap())
     );
 
     download_manager
-        .download_avatar(avatar_url, &avatar_filename)
+        .download_avatar(url.into(), &avatar_filename)
         .await
+        .map(Some)
         .tap_err(|e| error!(post = resp_post.id, ?e, "Failed to download avatar"))
 }
 
@@ -48,7 +59,13 @@ pub async fn fetch_emoji_from_retort(
     let filename = if let Some(emoji_path) = preloaded_store.custom_emoji(&r.emoji) {
         let filename = sanitize_filename::sanitize(emoji_path.rsplit('/').next().unwrap());
         download_manager
-            .download_asset(absolute_url(emoji_path), &filename, false)
+            .download_asset(
+                absolute_url(emoji_path)
+                    .ok_or(error::Error::InvalidAssetUrl)?
+                    .into(),
+                &filename,
+                false,
+            )
             .await?;
         filename
     } else {
@@ -58,7 +75,13 @@ pub async fn fetch_emoji_from_retort(
             utils::normalize_emoji(&r.emoji)
         );
         download_manager
-            .download_asset(absolute_url(&url), &filename, false)
+            .download_asset(
+                absolute_url(&url)
+                    .ok_or(error::Error::InvalidAssetUrl)?
+                    .into(),
+                &filename,
+                false,
+            )
             .await?;
         filename
     };
@@ -87,14 +110,14 @@ fn url_to_filename(url: &str) -> String {
     sanitize_filename::sanitize(new_name)
 }
 
-fn absolute_url(url: &str) -> String {
-    if url.starts_with("//") {
-        format!("https:{url}")
-    } else if url.starts_with('/') {
-        format!("https://shuiyuan.sjtu.edu.cn{url}")
-    } else {
-        url.to_string()
+fn absolute_url(raw: &str) -> Option<Url> {
+    static BASE: Lazy<Url> = Lazy::new(|| Url::parse("https://shuiyuan.sjtu.edu.cn/").unwrap());
+    let mut url = BASE.join(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
     }
+    url.set_fragment(None);
+    Some(url)
 }
 
 pub async fn fetch_assets_of_content(
@@ -111,7 +134,13 @@ pub async fn fetch_assets_of_content(
         .into_iter()
         .map(|url| async move {
             download_manager
-                .download_asset(absolute_url(&url), &url_to_filename(&url), false)
+                .download_asset(
+                    absolute_url(&url)
+                        .ok_or(error::Error::InvalidAssetUrl)?
+                        .into(),
+                    &url_to_filename(&url),
+                    false,
+                )
                 .await
         })
         .collect();
@@ -331,5 +360,25 @@ fn extract_asset_url(content: &str, anonymous: bool) -> ExtractAssetResult {
     ExtractAssetResult {
         urls: urls.into_inner(),
         rewritten_content,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::absolute_url;
+
+    #[test]
+    fn resolve_avatar_and_asset_urls() {
+        for (input, expected) in [
+            ("/avatar.png", "https://shuiyuan.sjtu.edu.cn/avatar.png"),
+            ("//cdn.example.org/a.png", "https://cdn.example.org/a.png"),
+            (
+                "https://cdn.example.org/a.png",
+                "https://cdn.example.org/a.png",
+            ),
+        ] {
+            assert_eq!(absolute_url(input).unwrap().as_str(), expected);
+        }
+        assert!(absolute_url("data:image/png;base64,AA==").is_none());
     }
 }

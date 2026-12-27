@@ -224,7 +224,7 @@ async fn process_resp_post(
     } else {
         (
             cooked,
-            Some(fetchers::fetch_avatar(download_manager, &resp_post).await?),
+            fetchers::fetch_avatar(download_manager, &resp_post).await?,
         )
     };
     let likes = likes_of_resp_post(&resp_post);
