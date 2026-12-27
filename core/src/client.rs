@@ -79,7 +79,9 @@ pub fn oauth_url(app_id: &Uuid, key: &RsaPublicKey, callback: bool) -> String {
 ///
 /// This function will return an error if the payload is invalid.
 pub fn token_from_payload(payload: &str, key: &RsaPrivateKey) -> Result<String> {
-    let ciphertext = BASE64_STANDARD.decode(payload.replace(' ', "").trim())?;
+    // Discourse can wrap the Base64 payload across lines.
+    let ciphertext =
+        BASE64_STANDARD.decode(payload.split_ascii_whitespace().collect::<String>())?;
 
     let decrypted = key.decrypt(Pkcs1v15Encrypt, &ciphertext)?;
 
@@ -363,5 +365,27 @@ impl ResponseExt for Response {
                 Err(_) => Err(Error::StreamStuck),
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{token_from_payload, Engine, Pkcs1v15Encrypt, RsaPrivateKey, BASE64_STANDARD};
+    use rsa::rand_core::OsRng;
+
+    #[test]
+    fn wrapped_authorization_payload() {
+        let key = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+        let data = key
+            .to_public_key()
+            .encrypt(&mut OsRng, Pkcs1v15Encrypt, br#"{"key":"example"}"#)
+            .unwrap();
+        let encoded = BASE64_STANDARD.encode(data);
+        let (start, end) = encoded.split_at(60);
+        for separator in ["", "\n", "\r\n"] {
+            let payload = format!("{start}{separator}{end}");
+            assert_eq!(token_from_payload(&payload, &key).unwrap(), "example");
+        }
+        assert!(token_from_payload("not base64!", &key).is_err());
     }
 }
